@@ -1,3 +1,14 @@
+"""
+Asks several questions to ResearchPilot (full workflow) and prints
+the real answers. No expected answers are stored here.
+
+Usage:
+    python test_all_questions.py        # ask every question
+    python test_all_questions.py 2      # ask only question number 2
+"""
+
+import sys
+
 import pymupdf
 
 from chunking import create_chunks
@@ -5,74 +16,51 @@ from retrieval import create_embeddings
 from agents import build_research_graph
 
 
-# 1. Enter the path to your test PDF
 PDF_PATH = "ssrn-7296758.pdf"
 
+QUESTIONS = [
+    "Why can adding more agents make the software quality worse instead of better?",
+    "How many papers were included in the final systematic review?",
+    "What limitations of multi-agent software development does the paper identify?",
+]
 
-# 2. Extract text from the PDF
+
 with pymupdf.open(PDF_PATH) as document:
-    pages = [
-        page.get_text()
-        for page in document
-    ]
+    pages = [page.get_text() for page in document]
 
-
-# 3. Create chunks and embeddings
-chunks = create_chunks(
-    pages,
-    chunk_size=180,
-    overlap=40
-)
-
+chunks = create_chunks(pages, chunk_size=180, overlap=40)
 embeddings = create_embeddings(chunks)
-
-
-# 4. Enter a question about your PDF
-question = "According to Section 1.4, Aim and Objectives, what does this work intend to analyze?"
-
-
-# 5. Build the LangGraph workflow
 graph = build_research_graph()
 
+selected = [int(a) for a in sys.argv[1:] if a.isdigit()]
 
-# 6. Prepare the initial state
-initial_state = {
-    "question": question,
-    "chunks": chunks,
-    "embeddings": embeddings,
-    "retrieved_chunks": [],
-    "draft_answer": "",
-    "verification_result": False,
-    "feedback": "",
-    "final_answer": "",
-    "retry_count": 0,
-    "max_retries": 2,
-    "error": ""
-}
+for number, question in enumerate(QUESTIONS, start=1):
 
+    if selected and number not in selected:
+        continue
 
-# 7. Run the workflow
-result = graph.invoke(initial_state)
+    result = graph.invoke({
+        "question": question,
+        "chunks": chunks,
+        "embeddings": embeddings,
+        "retrieved_chunks": [],
+        "draft_answer": "",
+        "verification_result": False,
+        "feedback": "",
+        "final_answer": "",
+        "retry_count": 0,
+        "max_retries": 2,
+        "error": "",
+    })
 
-print("\n========== RETRIEVED PASSAGES ==========\n")
+    print("\n" + "=" * 70)
+    print(f"QUESTION {number}: {question}")
+    print("=" * 70)
+    print("\nRetrieved pages:",
+          [item["page"] for item in result.get("retrieved_chunks", [])])
+    print("\nANSWER:\n" + result.get("final_answer", ""))
+    print("\nVerified:", result.get("verification_result"),
+          "| Attempts:", result.get("retry_count"))
 
-for item in result["retrieved_chunks"]:
-    print(f"Page: {item['page']}")
-    print(f"Score: {item['score']:.4f}")
-    print(item["chunk"])
-    print("-" * 60)
-
-
-# 8. Display the results
-print("\n========== FINAL ANSWER ==========\n")
-print(result["final_answer"])
-
-print("\n========== VERIFICATION ==========\n")
-print(result["verification_result"])
-
-print("\n========== RETRY COUNT ==========\n")
-print(result["retry_count"])
-
-if result.get("error"):
-    print("\n========== ERROR ==========\n")
-    print(result["error"])
+    if result.get("error"):
+        print("ERROR:", result["error"])

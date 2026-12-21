@@ -1,10 +1,17 @@
-
 import streamlit as st
 import pymupdf
 
 from chunking import create_chunks
-from retrieval import create_embeddings, search_chunks
-from llm import generate_answer
+from retrieval import create_embeddings
+
+try:
+    from agents import build_research_graph
+except Exception as import_error:
+    st.error(
+        "Could not start the agents. Check that your .env file contains "
+        f"GEMINI_API_KEY.\n\nDetails: {import_error}"
+    )
+    st.stop()
 
 
 # --------------------------------------------------
@@ -62,6 +69,15 @@ def process_pdf(pdf_bytes):
 
 
 # --------------------------------------------------
+# Multi-agent workflow (built once, reused)
+# --------------------------------------------------
+
+@st.cache_resource(show_spinner=False)
+def get_graph():
+    return build_research_graph()
+
+
+# --------------------------------------------------
 # Main application
 # --------------------------------------------------
 
@@ -94,6 +110,13 @@ if pdf_file is not None:
             "Ask a question about the paper"
         )
 
+        # A new PDF clears any answer from the previous one
+        pdf_id = (pdf_file.name, pdf_file.size)
+
+        if st.session_state.get("pdf_id") != pdf_id:
+            st.session_state["pdf_id"] = pdf_id
+            st.session_state.pop("result", None)
+
         if st.button("Generate Answer"):
 
             if not question.strip():
@@ -103,59 +126,82 @@ if pdf_file is not None:
             else:
 
                 # ----------------------------------
-                # Step 1: Retrieve relevant passages
+                # Run the multi-agent workflow:
+                # research -> verification -> (retry) -> report
                 # ----------------------------------
 
-                with st.spinner("Searching the research paper..."):
-
-                    results = search_chunks(
-                        question,
-                        chunks,
-                        embeddings,
-                        top_k=min(3, len(chunks))
-                    )
-
-                # ----------------------------------
-                # Step 2: Generate answer using Gemini
-                # ----------------------------------
+                initial_state = {
+                    "question": question,
+                    "chunks": chunks,
+                    "embeddings": embeddings,
+                    "retrieved_chunks": [],
+                    "draft_answer": "",
+                    "verification_result": False,
+                    "feedback": "",
+                    "final_answer": "",
+                    "retry_count": 0,
+                    "max_retries": 2,
+                    "error": ""
+                }
 
                 with st.spinner(
-                    "Gemini is analyzing the research paper..."
+                    "Agents are researching and verifying the answer..."
                 ):
 
-                    answer = generate_answer(
-                        question,
-                        results
+                    st.session_state["result"] = get_graph().invoke(
+                        initial_state
+                    )
+                    st.session_state["result_question"] = question
+
+        # ------------------------------------------
+        # Show the latest answer (survives reruns)
+        # ------------------------------------------
+
+        result = st.session_state.get("result")
+
+        if result:
+
+            st.markdown("---")
+            st.caption(
+                "Question: "
+                f"{st.session_state.get('result_question', '')}"
+            )
+
+            st.subheader("ResearchPilot Answer")
+
+            st.markdown(result.get("final_answer", ""))
+
+            if result.get("verification_result"):
+                st.caption(
+                    "✅ Verified against the paper "
+                    f"(attempts: {result.get('retry_count', 0)})"
+                )
+            else:
+                st.caption(
+                    "⚠️ Not fully verified "
+                    f"(attempts: {result.get('retry_count', 0)})"
+                )
+
+            with st.expander("View supporting passages"):
+
+                for i, item in enumerate(
+                    result.get("retrieved_chunks", []),
+                    start=1
+                ):
+
+                    st.markdown(f"### Result {i}")
+
+                    st.write(item["chunk"])
+
+                    st.caption(
+                        f"Source: Page {item['page']} | "
+                        f"Relevance score: {item['score']:.3f} | "
+                        f"Semantic similarity: "
+                        f"{item.get('vector_score', 0):.3f}"
                     )
 
-                # ----------------------------------
-                # Step 3: Display generated answer
-                # ----------------------------------
-
-                st.subheader("ResearchPilot Answer")
-
-                st.markdown(answer)
-
-                # ----------------------------------
-                # Step 4: Display supporting passages
-                # ----------------------------------
-
-                with st.expander("View supporting passages"):
-
-                    for i, result in enumerate(
-                        results,
-                        start=1
-                    ):
-
-                        st.markdown(f"### Result {i}")
-
-                        st.write(result["chunk"])
-
-                        st.caption(
-                            f"Source: Page {result['page']} | "
-                            f"Similarity score: "
-                            f"{result['score']:.3f}"
-                        )
+            with st.expander("View verifier feedback"):
+                st.write(result.get("feedback", ""))
 
     except Exception as error:
 

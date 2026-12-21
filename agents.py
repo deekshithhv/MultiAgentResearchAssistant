@@ -1,10 +1,14 @@
-
+import re
 from typing import TypedDict, List, Dict, Any
 
-from retrieval import search_chunks
-from llm import generate_answer
+from retrieval import hybrid_search_chunks
+from llm import generate_answer, call_llm
 
 from langgraph.graph import StateGraph, START, END
+
+
+# Passages sent to Gemini on the first attempt. Each retry widens this by 2.
+TOP_K = 5
 
 
 # ==========================================
@@ -29,6 +33,25 @@ class ResearchState(TypedDict):
     max_retries: int
 
     error: str
+
+
+# ==========================================
+# HELPERS
+# ==========================================
+
+def extract_search_keywords(feedback: str) -> str:
+    """Pull the 'SEARCH_KEYWORDS: ...' line out of the verifier's feedback."""
+
+    match = re.search(
+        r"SEARCH_KEYWORDS:\s*(.+)",
+        feedback or "",
+        flags=re.IGNORECASE
+    )
+
+    if not match:
+        return ""
+
+    return match.group(1).strip()[:200]
 
 
 # ==========================================
@@ -68,20 +91,25 @@ def research_agent(state: ResearchState) -> dict:
                 "error": "Number of embeddings does not match PDF chunks."
             }
 
-        # Refine retrieval query when retrying
+        # On a retry, add the verifier's focused search keywords
+        # (section names, exact terms) to the retrieval query.
         retrieval_query = question
 
-        if retry_count > 1 and feedback:
-            retrieval_query += (
-                "\nAdditional research needed: " + feedback
-            )
+        if retry_count >= 1:
+            keywords = extract_search_keywords(feedback)
 
-        # Retrieve relevant passages
-        retrieved_chunks = search_chunks(
+            if keywords:
+                retrieval_query += "\n" + keywords
+
+        # Look at more passages on every retry.
+        top_k = min(TOP_K + 2 * retry_count, len(chunks))
+
+        # Hybrid retrieval: semantic + keyword search
+        retrieved_chunks = hybrid_search_chunks(
             retrieval_query,
             chunks,
             embeddings,
-            top_k=3
+            top_k=top_k
         )
 
         # Handle empty retrieval
@@ -122,7 +150,6 @@ def research_agent(state: ResearchState) -> dict:
 # ==========================================
 # 3. VERIFICATION AGENT
 # ==========================================
-
 
 def verification_agent(state: ResearchState) -> dict:
 
@@ -192,6 +219,11 @@ Important instructions:
 - When asked for the main objective, prioritize
   an explicit aim or objective statement if it
   appears in the supplied evidence.
+- If the draft answer says the information is missing,
+  "not mentioned", or "not found", or otherwise does
+  NOT actually answer the question, you MUST return
+  VERDICT: FAIL, because the right passage may simply
+  not have been retrieved yet.
 - If important evidence appears to be missing,
   explain what information or section should
   be retrieved.
@@ -208,21 +240,27 @@ OR
 VERDICT: FAIL
 FEEDBACK: Explain what is inaccurate,
 irrelevant, incomplete, or missing.
+SEARCH_KEYWORDS: 3 to 6 exact words or phrases
+(section names, technical terms) likely to appear
+in the passage that should be retrieved next.
 """
 
-        # Evidence is already included in the prompt
-        response = generate_answer(prompt, [])
+        # Plain LLM call: the prompt already contains the evidence
+        response = call_llm(prompt).strip()
 
-        response = response.strip()
-        upper_response = response.upper()
+        verdict = re.search(
+            r"VERDICT:\s*\**\s*(PASS|FAIL)",
+            response,
+            flags=re.IGNORECASE
+        )
 
-        if "VERDICT: PASS" in upper_response:
+        if verdict and verdict.group(1).upper() == "PASS":
             return {
                 "verification_result": True,
                 "feedback": response
             }
 
-        if "VERDICT: FAIL" in upper_response:
+        if verdict and verdict.group(1).upper() == "FAIL":
             return {
                 "verification_result": False,
                 "feedback": response
@@ -245,6 +283,7 @@ irrelevant, incomplete, or missing.
                 f"Verification Agent failed: {str(e)}"
             )
         }
+
 
 # ==========================================
 # 4. REPORT AGENT
@@ -272,11 +311,21 @@ def report_agent(state: ResearchState) -> dict:
         elif verification_result:
             final_answer = draft_answer
 
-        # Return insufficient-evidence response
+        # Retries used up: show the best draft, clearly flagged
+        elif draft_answer.strip():
+            final_answer = (
+                f"{draft_answer}\n\n---\n"
+                "⚠️ **Note:** this answer could not be fully verified "
+                "against the retrieved PDF passages. Please check the "
+                "supporting passages.\n\n"
+                f"Verifier feedback:\n{feedback}"
+            )
+
+        # Nothing usable at all
         else:
             final_answer = (
-                "The answer could not be fully verified "
-                "against the available PDF evidence.\n\n"
+                "The answer could not be verified against the "
+                "available PDF evidence.\n\n"
                 f"Verification feedback:\n{feedback}\n\n"
                 "Please review the supporting passages "
                 "or provide additional research material."
